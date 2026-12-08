@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "accounts": {
+    "alice@example.com": {
+      "id": "alice@example.com",
+      "email": "alice@example.com",
+      "tierCode": "Pro",
+      "tierSubCode": "pro",
+      "tierName": "Google AI Pro",
+      "paidProRestricted": false,
+      "hasArgonAccess": true,
+      "companionProjectId": "example-companion-project",
+      "savedAt": "2026-12-08T00:00:00.000Z",
+      "cachedQuota": {
+        "tierCode": "Pro",
+        "tierSubCode": "pro",
+        "tierName": "Google AI Pro",
+        "quotaGroups": [
+          {
+            "id": "gemini",
+            "displayName": "Gemini Models",
+            "buckets": [
+              { "window": "weekly", "remainingPct": 96, "resetTime": "2026-12-14T10:00:00.000Z" },
+              { "window": "5h", "remainingPct": 96, "resetTime": "2026-12-08T19:00:00.000Z" }
+            ]
+          },
+          {
+            "id": "claude",
+            "displayName": "Claude and GPT Models",
+            "buckets": [
+              { "window": "weekly", "remainingPct": 100, "resetTime": "2026-12-14T10:00:00.000Z" },
+              { "window": "5h", "remainingPct": 100, "resetTime": "2026-12-08T19:00:00.000Z" }
+            ]
+          }
+        ],
+        "availableModels": [
+          { "label": "Gemini 4 Neon", "modelId": "Gemini 4 Neon" },
+          { "label": "Gemini 4 Carbon", "modelId": "Gemini 4 Carbon" },
+          { "label": "Gemini 4 Hydrogen", "modelId": "Gemini 4 Hydrogen" },
+          { "label": "Claude Opus 5.5", "modelId": "Claude Opus 5.5" },
+          { "label": "Claude Sonnet 5.5", "modelId": "Claude Sonnet 5.5" }
+        ]
+      }
+    }
+  },
+  "routing": {
+    "defaultPolicy": "auto_poll",
+    "tierFallbackToAny": true,
+    "autoRetryOnTransientError": true,
+    "lowQuotaThresholdPct": 5,
+    "models": {
+      "Gemini 4 Neon": "auto_poll",
+      "Claude Opus 5.5": "tier:pro"
+    }
+  }
+}

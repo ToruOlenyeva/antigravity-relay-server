@@ -1,0 +1,9 @@
+data/
+node_modules/
+.env
+docker-compose.yml
+relay-state.json
+vault.key
+*.log
+.DS_Store
+Thumbs.db

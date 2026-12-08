@@ -1,0 +1,34 @@
+{
+  "name": "antigravity-relay-server",
+  "version": "1.0.0",
+  "description": "Standalone Docker account pool, quota monitor, and CloudCode model router for Antigravity CLI (ACP).",
+  "type": "module",
+  "main": "src/main.mjs",
+  "scripts": {
+    "start": "node src/main.mjs",
+    "check": "node --check src/config.mjs src/vault.mjs src/oauth-elf.mjs src/auth-guard.mjs src/quota-probe.mjs src/router.mjs src/cloudcode-proxy.mjs src/api.mjs src/main.mjs web/i18n.js web/app.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "author": {
+    "name": "Toru Olenyeva",
+    "url": "https://github.com/ToruOlenyeva"
+  },
+  "homepage": "https://github.com/ToruOlenyeva/antigravity-relay-server#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ToruOlenyeva/antigravity-relay-server.git"
+  },
+  "keywords": [
+    "antigravity",
+    "google-antigravity",
+    "acp",
+    "cloudcode",
+    "proxy",
+    "docker",
+    "nodejs",
+    "ai-agent"
+  ],
+  "license": "MIT"
+}
