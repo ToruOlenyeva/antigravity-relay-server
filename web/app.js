@@ -28,6 +28,33 @@
     }
   }
 
+  function buildAccountScopedGoogleUrl(rawUrl, email = "") {
+    const cleanUrl = String(rawUrl || "").trim();
+    const cleanEmail = String(email || "").trim();
+    if (!cleanUrl || !cleanEmail) return cleanUrl;
+    try {
+      const parsed = new URL(cleanUrl);
+      if (parsed.protocol !== "https:") return cleanUrl;
+      const host = parsed.hostname.toLowerCase();
+      if (!/(^|\.)google\.com$/i.test(host)) return cleanUrl;
+      if (host === "accounts.google.com") {
+        if (!parsed.searchParams.has("authuser")) {
+          parsed.searchParams.set("authuser", cleanEmail);
+        }
+        return parsed.toString();
+      }
+      if (!parsed.searchParams.has("authuser")) {
+        parsed.searchParams.set("authuser", cleanEmail);
+      }
+      const chooser = new URL("https://accounts.google.com/AccountChooser");
+      chooser.searchParams.set("Email", cleanEmail);
+      chooser.searchParams.set("continue", parsed.toString());
+      return chooser.toString();
+    } catch {
+      return cleanUrl;
+    }
+  }
+
   function showToast(msg, isError = false) {
     const el = document.getElementById("toastBanner");
     el.textContent = msg;
@@ -220,10 +247,17 @@
         const msg = document.createElement("span");
         msg.textContent = acc.lastProbeError.message || "Error";
         eBox.appendChild(msg);
-        if (acc.lastProbeError.validationUrl) {
+        const errObj = acc.lastProbeError;
+        const isAgeVerifyNeed =
+          errObj.category === "age_verification_required" ||
+          /RESTRICTED_AGE|verified your age|18 years old or older/i.test(`${errObj.reason || ""} ${errObj.message || ""}`);
+        const effectiveValidationUrl =
+          errObj.validationUrl ||
+          (isAgeVerifyNeed ? "https://myaccount.google.com/age-verification" : "");
+        if (effectiveValidationUrl) {
           const link = document.createElement("a");
-          link.className = "btn secondary";
-          link.href = acc.lastProbeError.validationUrl;
+          link.className = "btn primary";
+          link.href = buildAccountScopedGoogleUrl(effectiveValidationUrl, acc.email);
           link.target = "_blank";
           link.rel = "noopener noreferrer";
           link.textContent = t("errVerifyBtn");
@@ -351,8 +385,17 @@
     if (Number(acc.routeBlockedUntil || 0) > Date.now()) return true;
     const err = acc.lastProbeError;
     if (!err || typeof err !== "object") return false;
-    if (err.status === 401 || err.status === 403) return true;
-    return ["auth_expired", "license_3501", "validation_required", "region_or_eligibility"].includes(err.category);
+    const status = Number(err.status || 0);
+    const cat = String(err.category || "").trim().toLowerCase();
+    if (
+      status === 401 ||
+      status === 403 ||
+      ["auth_expired", "license_3501", "age_verification_required", "validation_required", "region_or_eligibility", "region_restricted"].includes(cat)
+    ) {
+      return true;
+    }
+    const combined = `${err.reason || ""} ${err.apiStatus || ""} ${err.message || ""}`;
+    return /#3501|valid license|RESTRICTED_AGE|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
   }
 
   function findModelInAcc(acc, modelKey) {
@@ -377,12 +420,12 @@
     const bWk = bks.find((b) => /weekly|7d/i.test(b.window || b.bucketId || ""));
     const b5h = bks.find((b) => /5h/i.test(b.window || b.bucketId || ""));
     const defWk = Date.now() + WEEK_PENALTY_MS;
-    const weeklyPct = Number(bWk?.remainingPct ?? matched?.remainingPct ?? 100);
-    const weeklyResetTime = bWk?.resetTime || matched?.resetTime || "";
+    const weeklyPct = Number(matched?.weeklyPct ?? bWk?.remainingPct ?? matched?.remainingPct ?? 100);
+    const weeklyResetTime = matched?.weeklyResetTime || bWk?.resetTime || matched?.resetTime || "";
     const wkMs = weeklyResetTime ? new Date(weeklyResetTime).getTime() : defWk;
     const weeklyResetMs = Number.isFinite(wkMs) && wkMs > 0 ? wkMs : defWk;
-    const fiveHourPct = Number(b5h?.remainingPct ?? weeklyPct);
-    const fiveHourResetTime = b5h?.resetTime || weeklyResetTime;
+    const fiveHourPct = Number(matched?.fiveHourPct ?? b5h?.remainingPct ?? weeklyPct);
+    const fiveHourResetTime = matched?.fiveHourResetTime || b5h?.resetTime || weeklyResetTime;
     const fhMs = fiveHourResetTime ? new Date(fiveHourResetTime).getTime() : weeklyResetMs;
     const fiveHourResetMs = Number.isFinite(fhMs) && fhMs > 0 ? fhMs : weeklyResetMs;
     return {
@@ -488,7 +531,8 @@
     if (routeSpec.startsWith("account:")) {
       const targetId = routeSpec.slice(8);
       const target = allAccounts.find((a) => a.id === targetId);
-      if (target && !isAccountBlocked(target)) {
+      const isTargetBlocked = Boolean(target && isAccountBlocked(target));
+      if (target && !isTargetBlocked) {
         const m = findModelInAcc(target, modelKey);
         if (m) {
           const dual = extractDualQuotaUi(target, modelKey, m);
@@ -505,13 +549,17 @@
         });
         if (fb) {
           return {
-            text: `${shortAccountName(target) || targetId} ${t("subFallbackTag")}${shortAccountName(fb.acc)} · ${formatQuotaPreview(fb.dual)}`,
+            text: `${shortAccountName(target) || targetId} ${t(isTargetBlocked ? "subBlockedFallbackTag" : "subFallbackTag")}${shortAccountName(fb.acc)} · ${formatQuotaPreview(fb.dual)}`,
             level: "warn",
-            pill: t("pillAccFallback")
+            pill: t(isTargetBlocked ? "pillAccBlockedFallback" : "pillAccFallback")
           };
         }
       }
-      return { text: t("subNoQuota"), level: "danger", pill: t("exhaustedTag") };
+      return {
+        text: t("subNoQuota"),
+        level: "danger",
+        pill: isTargetBlocked ? t("pillAccBlocked") : t("exhaustedTag")
+      };
     }
     return { text: "", level: "", pill: "" };
   }

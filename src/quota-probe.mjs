@@ -50,21 +50,42 @@ function isTrustedValidationUrl(rawUrl) {
 export function parseCloudCodeApiError(resp, endpoint = "") {
   if (!resp) return null;
   const status = Number(resp.status || 0);
-  if (status >= 200 && status < 300 && !resp.data?.error && !Array.isArray(resp.data?.ineligibleTiers)) {
+  let parsedData = resp.data || null;
+  if (!parsedData && typeof resp.raw === "string" && resp.raw.trim()) {
+    try {
+      const rawParsed = JSON.parse(resp.raw);
+      parsedData = Array.isArray(rawParsed) ? rawParsed[0] : rawParsed;
+    } catch {}
+  }
+  const dataObj = Array.isArray(parsedData)
+    ? (parsedData[0] && typeof parsedData[0] === "object" ? parsedData[0] : {})
+    : (parsedData && typeof parsedData === "object" ? parsedData : {});
+  if (status >= 200 && status < 300 && !dataObj?.error && !Array.isArray(dataObj?.ineligibleTiers)) {
     return null;
   }
-  const errObj = resp.data?.error || {};
+  const errObj = dataObj?.error && typeof dataObj.error === "object" ? dataObj.error : {};
   const details = Array.isArray(errObj.details) ? errObj.details : [];
   let reason = "";
   let validationUrl = "";
   let validationFromStruct = false;
+  let detailMessage = "";
 
   for (const d of details) {
     if (!d || typeof d !== "object") continue;
     if (!reason && d.reason) reason = String(d.reason).trim();
-    if (!validationUrl && d.metadata?.validation_url && isTrustedValidationUrl(d.metadata.validation_url)) {
-      validationUrl = String(d.metadata.validation_url).trim();
-      validationFromStruct = true;
+    const meta = d.metadata && typeof d.metadata === "object" ? d.metadata : null;
+    if (meta) {
+      if (!validationUrl) {
+        const candUrl = String(meta.validation_url || meta.validationUrl || meta.appeal_url || meta.url || "").trim();
+        if (isTrustedValidationUrl(candUrl)) {
+          validationUrl = candUrl;
+          validationFromStruct = true;
+        }
+      }
+      if (!detailMessage) {
+        const metaMsg = String(meta.validation_error_message || meta.message || "").trim();
+        if (metaMsg) detailMessage = metaMsg;
+      }
     }
     if (Array.isArray(d.links)) {
       for (const l of d.links) {
@@ -75,40 +96,54 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
       }
     }
   }
-  for (const t of resp.data?.ineligibleTiers || []) {
+  for (const t of dataObj?.ineligibleTiers || []) {
     const vUrl = String(t?.validationUrl || "").trim();
     if (!validationUrl && isTrustedValidationUrl(vUrl)) {
       validationUrl = vUrl;
       validationFromStruct = true;
     }
     if (!reason && t?.reasonCode) reason = String(t.reasonCode).trim();
+    if (!detailMessage && t?.reasonMessage) detailMessage = String(t.reasonMessage).trim();
   }
 
-  const rawBodyMsg = String(errObj.message || resp.data?.error_description || resp.data?.message || resp.error || resp.raw || "").trim();
+  const rawBodyMsg = String(
+    errObj.message || dataObj?.error_description || dataObj?.message || resp.error || resp.raw || ""
+  ).trim();
   if (!validationUrl) {
-    const m = /https:\/\/[^\s"'<>]+/i.exec(rawBodyMsg);
+    const m = /https:\/\/[^\s"'<>]+/i.exec(`${detailMessage} ${rawBodyMsg}`);
     if (m && isTrustedValidationUrl(m[0].replace(/[.,;)]+$/, ""))) {
       validationUrl = m[0].replace(/[.,;)]+$/, "");
     }
   }
   if (!reason && /#3501|valid license/i.test(rawBodyMsg)) reason = "#3501";
 
-  const combined = `${reason} ${errObj.status || ""} ${rawBodyMsg}`.trim();
+  const combined = `${reason} ${errObj.status || ""} ${rawBodyMsg} ${detailMessage}`.trim();
   let category = "upstream_error";
   if (status === 401 || /invalid_grant|UNAUTHENTICATED|invalid authentication/i.test(combined)) {
     category = "auth_expired";
     if (!validationFromStruct) validationUrl = "";
   } else if (/#3501|valid license/i.test(combined)) {
     category = "license_3501";
-  } else if (/VALIDATION_REQUIRED|verify your account/i.test(combined) || Boolean(validationUrl)) {
+  } else if (/RESTRICTED_AGE|verified your age|18 years old or older/i.test(combined)) {
+    category = "age_verification_required";
+    if (!reason) reason = "RESTRICTED_AGE";
+    if (!validationUrl) validationUrl = "https://myaccount.google.com/age-verification";
+  } else if (/VALIDATION_REQUIRED|verify your account|validation_url/i.test(combined) || Boolean(validationUrl)) {
     category = "validation_required";
-  } else if (status === 429 || /RESOURCE_EXHAUSTED|rate limit/i.test(combined)) {
+    if (!reason) reason = "VALIDATION_REQUIRED";
+  } else if (status === 429 || /RESOURCE_EXHAUSTED|rate limit|quota/i.test(combined)) {
     category = "quota_exhausted";
-  } else if (status === 403 || /PERMISSION_DENIED/i.test(combined)) {
+  } else if (status === 403 || /PERMISSION_DENIED|not eligible|country|region|unsupported/i.test(combined)) {
     category = "region_or_eligibility";
   } else if (status < 0) {
     category = "network_error";
   }
+
+  const message = rawBodyMsg
+    ? (status > 0 && !new RegExp(`^HTTP\\s+${status}\\b`, "i").test(rawBodyMsg)
+        ? `HTTP ${status}: ${rawBodyMsg}`
+        : rawBodyMsg).slice(0, 500)
+    : (status > 0 ? `HTTP ${status}` : "");
 
   return {
     status,
@@ -116,12 +151,12 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
     reason,
     category,
     endpoint,
-    message: rawBodyMsg ? `HTTP ${status}: ${rawBodyMsg}`.slice(0, 500) : `HTTP ${status}`,
+    message,
     validationUrl
   };
 }
 
-function decodeBody(buf, encoding) {
+export function decodeBody(buf, encoding) {
   const enc = String(encoding || "").toLowerCase();
   if (!buf.length) return "";
   try {
@@ -323,6 +358,112 @@ export async function ensureValidAccessToken(config, store, acc) {
   return expired && !accessToken ? "" : accessToken;
 }
 
+export function parseQuotaExhaustedResetMs(text) {
+  const s = String(text || "");
+  if (!s) return null;
+  const now = Date.now();
+  const resMatch = /Resets in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(s);
+  if (resMatch) {
+    let totalSec = 0;
+    for (const part of resMatch[1].matchAll(/(\d+)\s*([dhms])/gi)) {
+      const val = Number(part[1] || 0);
+      const unit = String(part[2] || "").toLowerCase();
+      if (unit === "d") totalSec += val * 86400;
+      else if (unit === "h") totalSec += val * 3600;
+      else if (unit === "m") totalSec += val * 60;
+      else if (unit === "s") totalSec += val;
+    }
+    if (totalSec > 0) {
+      const durationMs = totalSec * 1000;
+      const resetAtMs = now + durationMs;
+      return { durationMs, resetAtMs, resetTime: new Date(resetAtMs).toISOString() };
+    }
+  }
+  const delayMatch = /quotaResetDelay["':\s]+(\d+)s/i.exec(s);
+  if (delayMatch) {
+    const sec = Number(delayMatch[1] || 0);
+    if (sec > 0) {
+      const durationMs = sec * 1000;
+      const resetAtMs = now + durationMs;
+      return { durationMs, resetAtMs, resetTime: new Date(resetAtMs).toISOString() };
+    }
+  }
+  const tsMatch = /quotaResetTimeStamp["':\s]+([0-9T:\-.+Z]+)/i.exec(s);
+  if (tsMatch) {
+    const parsedMs = new Date(tsMatch[1]).getTime();
+    if (Number.isFinite(parsedMs) && parsedMs > now) {
+      return { durationMs: parsedMs - now, resetAtMs: parsedMs, resetTime: new Date(parsedMs).toISOString() };
+    }
+  }
+  return null;
+}
+
+export function getActiveQuotaExhaustedEntry(acc, baseFamily, matchedModel = null) {
+  const map = acc?.quotaExhaustedByModel;
+  if (!map || typeof map !== "object") return null;
+  const nowMs = Date.now();
+  const candidates = [];
+  const pushKey = (k) => {
+    const clean = String(k || "").trim().toLowerCase();
+    if (clean && !candidates.includes(clean)) candidates.push(clean);
+  };
+  pushKey(baseFamily);
+  pushKey(matchedModel?.modelId);
+  pushKey(matchedModel?.label);
+  for (const [k, entry] of Object.entries(map)) {
+    if (!entry || Number(entry.until || 0) <= nowMs) {
+      delete map[k];
+      continue;
+    }
+    if (candidates.includes(k.toLowerCase())) {
+      return entry;
+    }
+  }
+  if (Object.keys(map).length === 0) delete acc.quotaExhaustedByModel;
+  return null;
+}
+
+export function applyQuotaExhaustedOverridesToQuota(acc, quotaObj) {
+  const map = acc?.quotaExhaustedByModel;
+  if (!map || typeof map !== "object") return false;
+  const nowMs = Date.now();
+  const activeEntries = [];
+  for (const [k, entry] of Object.entries(map)) {
+    if (!entry || Number(entry.until || 0) <= nowMs) {
+      delete map[k];
+    } else {
+      activeEntries.push([k.toLowerCase(), entry]);
+    }
+  }
+  if (activeEntries.length === 0) {
+    delete acc.quotaExhaustedByModel;
+    return false;
+  }
+  const models = Array.isArray(quotaObj?.availableModels) ? quotaObj.availableModels : [];
+  let changed = false;
+  for (const m of models) {
+    if (!m || typeof m !== "object") continue;
+    const mId = String(m.modelId || m.label || "").trim().toLowerCase();
+    const mVars = Array.isArray(m.variantIds) ? m.variantIds.map((v) => String(v).trim().toLowerCase()) : [];
+    const hit = activeEntries.find(([k]) => k === mId || mVars.includes(k));
+    if (!hit) continue;
+    const entry = hit[1];
+    if (Number(m.remainingPct ?? 0) > 0 || Number(m.weeklyPct ?? 0) > 0 || Number(m.fiveHourPct ?? 0) > 0 || !m.exhaustedByProxy429) {
+      m.remainingPct = 0;
+      m.weeklyPct = 0;
+      m.fiveHourPct = 0;
+      if (entry.resetTime) {
+        m.resetTime = entry.resetTime;
+        m.weeklyResetTime = entry.resetTime;
+        m.fiveHourResetTime = entry.resetTime;
+      }
+      m.exhaustedByProxy429 = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function probeAccountQuota(config, store, accountId) {
   if (inFlightProbes.has(accountId)) return inFlightProbes.get(accountId);
 
@@ -366,7 +507,11 @@ export function probeAccountQuota(config, store, accountId) {
 
     if (modelsResp.status === 200 && modelsResp.data?.models) {
       learnModelsIntoRegistry(state, modelsResp.data);
-      const tierInfo = detectAccountTier(modelsResp.data.models, userTier, acc.tierCode || "");
+      const prevTierCode = acc.tierCode || "";
+      const tierInfo = detectAccountTier(modelsResp.data.models, userTier, prevTierCode);
+      if (tierInfo.tierCode !== "Unknown" && prevTierCode && prevTierCode !== "Unknown" && prevTierCode !== tierInfo.tierCode) {
+        delete acc.quotaExhaustedByModel;
+      }
       const quotaGroups = [];
       for (const g of quotaResp.data?.groups || []) {
         const gName = String(g.displayName || g.groupId || "").trim();
@@ -425,12 +570,9 @@ export function probeAccountQuota(config, store, accountId) {
         availableModels: Array.from(grouped.values()),
         updatedAt: Date.now()
       };
-      acc.lastProbeError = ineligibleInfo || null;
-      if (ineligibleInfo?.category === "validation_required") {
-        acc.routeBlockedUntil = Date.now() + 600000;
-      } else if (!ineligibleInfo) {
-        delete acc.routeBlockedUntil;
-      }
+      applyQuotaExhaustedOverridesToQuota(acc, acc.cachedQuota);
+      acc.lastProbeError = ineligibleInfo ? { ...ineligibleInfo, at: Date.now() } : null;
+      delete acc.routeBlockedUntil;
       syncPoolSubTiers(state);
       store.save();
       return acc.cachedQuota;
@@ -439,9 +581,7 @@ export function probeAccountQuota(config, store, accountId) {
     const errInfo = parseCloudCodeApiError(modelsResp, "fetchAvailableModels") || ineligibleInfo;
     if (errInfo) {
       acc.lastProbeError = { ...errInfo, at: Date.now() };
-      if (errInfo.status === 401 || errInfo.status === 403) {
-        acc.routeBlockedUntil = Date.now() + 600000;
-      }
+      delete acc.routeBlockedUntil;
       store.save();
     }
     return acc.cachedQuota || null;

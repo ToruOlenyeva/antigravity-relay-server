@@ -1,7 +1,14 @@
 import http from "node:http";
 import https from "node:https";
 import zlib from "node:zlib";
-import { ensureValidAccessToken, parseCloudCodeApiError, probeAccountQuota } from "./quota-probe.mjs";
+import {
+  applyQuotaExhaustedOverridesToQuota,
+  decodeBody,
+  ensureValidAccessToken,
+  parseCloudCodeApiError,
+  parseQuotaExhaustedResetMs,
+  probeAccountQuota
+} from "./quota-probe.mjs";
 import { patchFetchAvailableModelsWithPool, selectAccountForModel, stripThoughtSignaturesFromJson } from "./router.mjs";
 
 const sleep = (ms, signal) =>
@@ -189,7 +196,15 @@ export function startProxyServer(config, store) {
 
       const status = fwd.res.statusCode || 200;
       if (status >= 200 && status < 300) {
-        if (targetAcc && isInference) scheduleQuotaRefresh(targetAcc.id);
+        if (targetAcc && isInference) {
+          if (targetAcc.lastProbeError || targetAcc.routeBlockedUntil || targetAcc.lastTokenRefreshError) {
+            delete targetAcc.lastProbeError;
+            delete targetAcc.routeBlockedUntil;
+            delete targetAcc.lastTokenRefreshError;
+            store.save();
+          }
+          scheduleQuotaRefresh(targetAcc.id);
+        }
         if (isModelsList) {
           const chunks = [];
           fwd.res.on("data", (c) => chunks.push(c));
@@ -222,25 +237,47 @@ export function startProxyServer(config, store) {
       const errChunks = [];
       for await (const ch of fwd.res) errChunks.push(ch);
       const errBuf = Buffer.concat(errChunks);
+      const errText = decodeBody(errBuf, fwd.res.headers["content-encoding"]);
+      const isHelperNotFoundRetry = Boolean(picked?.isInternalHelper && status === 404);
 
-      if (targetAcc && (status === 401 || status === 403 || status === 429)) {
+      if (targetAcc && (status === 401 || status === 403 || status === 429 || isHelperNotFoundRetry)) {
         excludedIds.add(targetAcc.id);
         if (status === 401 || status === 403) {
-          const parsedErr = parseCloudCodeApiError(
-            { status, raw: errBuf.toString("utf8") },
-            req.url
-          );
+          const parsedErr = parseCloudCodeApiError({ status, raw: errText }, req.url);
           if (parsedErr) {
             targetAcc.lastProbeError = { ...parsedErr, at: Date.now() };
-            targetAcc.routeBlockedUntil = Date.now() + 600000;
+            delete targetAcc.routeBlockedUntil;
             store.save();
+          }
+        } else if (status === 429) {
+          const parsedErr = parseCloudCodeApiError({ status: 429, raw: errText }, req.url);
+          const errCombined = `${parsedErr?.reason || ""} ${parsedErr?.message || ""} ${errText}`;
+          if (/QUOTA_EXHAUSTED|Individual quota reached|quota reached|Resets in/i.test(errCombined)) {
+            const resetInfo = parseQuotaExhaustedResetMs(errCombined);
+            const untilMs = resetInfo ? resetInfo.resetAtMs : (Date.now() + 600000);
+            const resetTime = resetInfo ? resetInfo.resetTime : new Date(untilMs).toISOString();
+            const familyKey = String(picked?.family || rawModel || "").trim().toLowerCase();
+            if (familyKey) {
+              if (!targetAcc.quotaExhaustedByModel || typeof targetAcc.quotaExhaustedByModel !== "object") {
+                targetAcc.quotaExhaustedByModel = {};
+              }
+              targetAcc.quotaExhaustedByModel[familyKey] = {
+                until: untilMs,
+                resetTime,
+                at: Date.now(),
+                reason: parsedErr?.reason || "QUOTA_EXHAUSTED",
+                message: String(parsedErr?.message || "").slice(0, 300)
+              };
+              applyQuotaExhaustedOverridesToQuota(targetAcc, targetAcc.cachedQuota);
+              store.save();
+            }
           }
         }
       }
 
       const canRetry =
         attempt + 1 < maxAttempts &&
-        (status === 429 || status === 401 || status === 403 || (autoRetry && [500, 502, 503, 504].includes(status)));
+        (status === 429 || status === 401 || status === 403 || isHelperNotFoundRetry || (autoRetry && [500, 502, 503, 504].includes(status)));
       if (canRetry) {
         stats.retries += 1;
         if (excludedIds.size >= poolAccounts.length) {

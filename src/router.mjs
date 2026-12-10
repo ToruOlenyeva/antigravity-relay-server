@@ -1,4 +1,4 @@
-import { stripModelVariantSuffix } from "./quota-probe.mjs";
+import { getActiveQuotaExhaustedEntry, stripModelVariantSuffix } from "./quota-probe.mjs";
 
 const WEEK_PENALTY_MS = 7 * 24 * 3600 * 1000;
 const FALLBACK_TIER_ORDER = ["free", "plus", "pro_lite", "pro", "ultra"];
@@ -52,8 +52,17 @@ export function isAccountRouteBlocked(acc, now = Date.now()) {
   if (Number(acc.routeBlockedUntil || 0) > now) return true;
   const err = acc.lastProbeError;
   if (!err || typeof err !== "object") return false;
-  if (err.status === 401 || err.status === 403) return true;
-  return ["auth_expired", "license_3501", "validation_required", "region_or_eligibility"].includes(err.category);
+  const status = Number(err.status || 0);
+  const cat = String(err.category || "").trim().toLowerCase();
+  if (
+    status === 401 ||
+    status === 403 ||
+    ["auth_expired", "license_3501", "age_verification_required", "validation_required", "region_or_eligibility", "region_restricted"].includes(cat)
+  ) {
+    return true;
+  }
+  const combined = `${err.reason || ""} ${err.apiStatus || ""} ${err.message || ""}`;
+  return /#3501|valid license|RESTRICTED_AGE|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
 }
 
 export function resolveModelFamily(rawModel, state) {
@@ -62,6 +71,7 @@ export function resolveModelFamily(rawModel, state) {
   const lower = s.toLowerCase();
   const stripped = stripModelVariantSuffix(s);
   const strippedLower = stripped.toLowerCase();
+  const strippedNorm = strippedLower.replace(/[-_\s]+/g, " ").trim();
   const reg = state.meta?.dynamicModelRegistry || {};
 
   if (reg.placeholderToFamily?.[lower]) return reg.placeholderToFamily[lower];
@@ -71,7 +81,14 @@ export function resolveModelFamily(rawModel, state) {
     for (const m of acc.cachedQuota?.availableModels || []) {
       const mFam = stripModelVariantSuffix(m.label || m.modelId || "");
       if (!mFam) continue;
-      if (mFam.toLowerCase() === lower || mFam.toLowerCase() === strippedLower) return mFam;
+      const mFamLower = mFam.toLowerCase();
+      if (
+        mFamLower === lower ||
+        mFamLower === strippedLower ||
+        mFamLower.replace(/[-_\s]+/g, " ").trim() === strippedNorm
+      ) {
+        return mFam;
+      }
       if (Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === lower)) {
         return mFam;
       }
@@ -95,6 +112,94 @@ function findGroupForModel(groups, familyLower) {
   return groups.find((g) => /gemini/i.test(g.displayName || g.id || "")) || groups[0] || null;
 }
 
+function lookupRouteEntryForKey(routeMap, candidateKey) {
+  if (!routeMap || !candidateKey) return null;
+  const clean = String(candidateKey).trim();
+  const lower = clean.toLowerCase();
+  const norm = lower.replace(/[-_\s]+/g, " ").trim();
+  if (routeMap[clean]) return { key: clean, routeSpec: routeMap[clean] };
+  if (routeMap[lower]) return { key: lower, routeSpec: routeMap[lower] };
+  for (const [k, v] of Object.entries(routeMap)) {
+    const kl = String(k || "").trim().toLowerCase();
+    if (kl === lower || kl.replace(/[-_\s]+/g, " ").trim() === norm) {
+      return { key: k, routeSpec: v };
+    }
+  }
+  return null;
+}
+
+function stripInternalHelperSuffix(rawModelStr) {
+  let s = String(rawModelStr || "").trim();
+  s = s.replace(/(?:[-_\s]+(?:sonar|helper|eval|check|guard|router|classifier|summarizer|title|autocomplete|tab|inline))+$/i, "");
+  s = s.replace(/(?:[-_\s]+tiered)?(?:[-_\s]+(?:xhigh|high|medium|low|fast|thinking))+$/i, "");
+  return s.trim();
+}
+
+function isModelVisibleInPool(state, rawModel, baseFamily) {
+  const needles = new Set(
+    [rawModel, baseFamily].map((x) => String(x || "").trim().toLowerCase()).filter(Boolean)
+  );
+  for (const acc of Object.values(state?.accounts || {})) {
+    for (const m of acc?.cachedQuota?.availableModels || []) {
+      const lbl = String(m?.modelId || m?.label || "").trim().toLowerCase();
+      if (needles.has(lbl)) return true;
+      if (Array.isArray(m?.variantIds) && m.variantIds.some((v) => needles.has(String(v).trim().toLowerCase()))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveInternalHelperRoute(rawModel, baseFamily, state) {
+  const routing = state?.routing || {};
+  const routeMap = routing.models || {};
+  const defaultSpec = String(routing.defaultPolicy || "auto_poll").trim() || "auto_poll";
+  const normalizeSpec = (s) => {
+    const t = String(s || "").trim();
+    return !t || t === "follow_current" ? defaultSpec : t;
+  };
+  const raw = String(rawModel || "").trim();
+  const fam = String(baseFamily || "").trim();
+  const rawLower = raw.toLowerCase();
+  const rawUpper = raw.toUpperCase();
+
+  const explicit = routeMap[fam] || routeMap[raw] || routeMap[rawLower] || routeMap[rawUpper];
+  if (explicit) {
+    return { routeSpec: normalizeSpec(explicit), routingFamily: fam || raw, isInternalHelper: false };
+  }
+
+  const strippedRaw = stripInternalHelperSuffix(raw);
+  if (strippedRaw && strippedRaw.toLowerCase() !== rawLower) {
+    const resolvedBase = resolveModelFamily(strippedRaw, state) || strippedRaw;
+    const inheritedEntry =
+      lookupRouteEntryForKey(routeMap, resolvedBase) ||
+      lookupRouteEntryForKey(routeMap, strippedRaw);
+    if (inheritedEntry) {
+      return {
+        routeSpec: normalizeSpec(inheritedEntry.routeSpec),
+        routingFamily: inheritedEntry.key,
+        isInternalHelper: true
+      };
+    }
+    return {
+      routeSpec: defaultSpec === "follow_current" ? "auto_poll" : defaultSpec,
+      routingFamily: resolvedBase || fam || raw,
+      isInternalHelper: true
+    };
+  }
+
+  const isLegacyInternal =
+    /\bsonar\b|\bflash\b|\blite\b|chat_|tab_|helper|classifier|summarizer|eval|guard/i.test(`${raw} ${fam}`) ||
+    (Boolean(raw) && Object.keys(state?.accounts || {}).length > 0 && !isModelVisibleInPool(state, raw, fam));
+
+  return {
+    routeSpec: defaultSpec === "follow_current" ? "auto_poll" : defaultSpec,
+    routingFamily: fam || raw,
+    isInternalHelper: isLegacyInternal
+  };
+}
+
 export function extractModelDualQuota(quotaObj, matchedModel, familyStr) {
   const now = Date.now();
   const defWk = now + WEEK_PENALTY_MS;
@@ -103,20 +208,21 @@ export function extractModelDualQuota(quotaObj, matchedModel, familyStr) {
   const bWk = bks.find((b) => /weekly|7d/i.test(b.window || b.bucketId || ""));
   const b5h = bks.find((b) => /5h/i.test(b.window || b.bucketId || ""));
 
-  const weeklyPct = Number(bWk?.remainingPct ?? matchedModel?.remainingPct ?? 100);
-  const wkStr = bWk?.resetTime || matchedModel?.resetTime || "";
+  const weeklyPct = Number(matchedModel?.weeklyPct ?? bWk?.remainingPct ?? matchedModel?.remainingPct ?? 100);
+  const wkStr = matchedModel?.weeklyResetTime || bWk?.resetTime || matchedModel?.resetTime || "";
   const wkMs = wkStr ? new Date(wkStr).getTime() : defWk;
   const weeklyResetMs = Number.isFinite(wkMs) && wkMs > 0 ? wkMs : defWk;
 
-  const fiveHourPct = Number(b5h?.remainingPct ?? weeklyPct);
-  const fhStr = b5h?.resetTime || wkStr;
+  const fiveHourPct = Number(matchedModel?.fiveHourPct ?? b5h?.remainingPct ?? weeklyPct);
+  const fhStr = matchedModel?.fiveHourResetTime || b5h?.resetTime || wkStr;
   const fhMs = fhStr ? new Date(fhStr).getTime() : weeklyResetMs;
   const fiveHourResetMs = Number.isFinite(fhMs) && fhMs > 0 ? fhMs : weeklyResetMs;
 
   return { weeklyPct, weeklyResetMs, fiveHourPct, fiveHourResetMs };
 }
 
-function collectAccountCandidate(acc, familyLower, thresholdPct) {
+function collectAccountCandidate(acc, familyStr, thresholdPct) {
+  const familyLower = String(familyStr || "").toLowerCase();
   const quota = acc.cachedQuota;
   if (!quota || typeof quota !== "object") return null;
   const models = quota.availableModels || [];
@@ -125,6 +231,9 @@ function collectAccountCandidate(acc, familyLower, thresholdPct) {
     return id === familyLower || (Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === familyLower));
   });
   if (!matched && familyLower && models.length > 0 && !findGroupForModel(quota.quotaGroups, familyLower)) {
+    return null;
+  }
+  if (getActiveQuotaExhaustedEntry(acc, familyStr, matched)) {
     return null;
   }
   const dual = extractModelDualQuota(quota, matched, familyLower);
@@ -165,9 +274,10 @@ export function selectAccountForModel(rawModel, state, excludedIds = new Set()) 
   const thresholdPct = Number(routing.lowQuotaThresholdPct ?? 5);
   const allowFallback = routing.tierFallbackToAny !== false;
   const family = resolveModelFamily(rawModel, state);
-  const familyLower = family.toLowerCase();
-  const rawSpec = String(routing.models?.[family] || routing.models?.[rawModel] || routing.defaultPolicy || "auto_poll").trim();
-  const routeSpec = rawSpec === "follow_current" ? "auto_poll" : rawSpec;
+  const resolved = resolveInternalHelperRoute(rawModel, family, state);
+  const routeSpec = resolved.routeSpec;
+  const routingFamily = resolved.routingFamily || family;
+  const isInternalHelper = Boolean(resolved.isInternalHelper);
 
   const pool = Object.values(state.accounts || {}).filter(
     (acc) => acc && acc.storedToken?.token && !excludedIds.has(acc.id) && !isAccountRouteBlocked(acc, now)
@@ -175,7 +285,7 @@ export function selectAccountForModel(rawModel, state, excludedIds = new Set()) 
   if (pool.length === 0) return null;
 
   const tryPickBest = (list, preferLowerTier = false) => {
-    const cands = list.map((acc) => collectAccountCandidate(acc, familyLower, thresholdPct)).filter(Boolean);
+    const cands = list.map((acc) => collectAccountCandidate(acc, routingFamily, thresholdPct)).filter(Boolean);
     return rankCandidates(cands, preferLowerTier);
   };
 
@@ -183,26 +293,26 @@ export function selectAccountForModel(rawModel, state, excludedIds = new Set()) 
     const targetId = routeSpec.slice(8).trim();
     const pinned = pool.find((a) => a.id === targetId);
     if (pinned) {
-      const hit = collectAccountCandidate(pinned, familyLower, thresholdPct);
-      if (hit) return { acc: hit.acc, policy: routeSpec, family };
+      const hit = collectAccountCandidate(pinned, routingFamily, thresholdPct);
+      if (hit) return { acc: hit.acc, policy: routeSpec, family: routingFamily, isInternalHelper };
     }
     if (!allowFallback) return null;
     const pinnedTier = pinned ? getAccountTierKey(pinned) : "";
     if (pinnedTier) {
       const sameTier = tryPickBest(pool.filter((a) => getAccountTierKey(a) === pinnedTier));
-      if (sameTier) return { acc: sameTier.acc, policy: routeSpec, family, fallback: true };
+      if (sameTier) return { acc: sameTier.acc, policy: routeSpec, family: routingFamily, isInternalHelper, fallback: true };
     }
   } else if (routeSpec.startsWith("tier:")) {
     const tierKey = routeSpec.slice(5).trim().toLowerCase();
     const matched = tryPickBest(pool.filter((a) => getAccountTierKey(a) === tierKey));
-    if (matched) return { acc: matched.acc, policy: routeSpec, family };
+    if (matched) return { acc: matched.acc, policy: routeSpec, family: routingFamily, isInternalHelper };
     if (!allowFallback) return null;
     const fb = tryPickBest(pool, true);
-    if (fb) return { acc: fb.acc, policy: routeSpec, family, fallback: true };
+    if (fb) return { acc: fb.acc, policy: routeSpec, family: routingFamily, isInternalHelper, fallback: true };
   }
 
   const best = tryPickBest(pool, false) || { acc: pool[0] };
-  return best?.acc ? { acc: best.acc, policy: routeSpec, family } : null;
+  return best?.acc ? { acc: best.acc, policy: routeSpec, family: routingFamily, isInternalHelper } : null;
 }
 
 export function patchFetchAvailableModelsWithPool(rawBodyBuf, state) {
@@ -219,7 +329,7 @@ export function patchFetchAvailableModelsWithPool(rawBodyBuf, state) {
         (a.cachedQuota?.availableModels || []).some((am) => {
           const id = String(am.modelId || am.label || "").toLowerCase();
           const hasVar = Array.isArray(am.variantIds) && am.variantIds.some((v) => String(v).toLowerCase() === slug.toLowerCase());
-          return (id === fam || hasVar) && Number(am.remainingPct ?? 100) > 0;
+          return (id === fam || hasVar) && !getActiveQuotaExhaustedEntry(a, fam, am) && Number(am.remainingPct ?? 100) > 0;
         })
       );
       if (cand && (!m.quotaInfo || Number(m.quotaInfo.remainingFraction || 0) <= 0)) {

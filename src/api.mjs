@@ -65,6 +65,7 @@ function sanitizeAccountForUi(acc) {
     routeBlockedUntil: acc.routeBlockedUntil || 0,
     lastProbeError: acc.lastProbeError || null,
     lastTokenRefreshError: acc.lastTokenRefreshError || null,
+    quotaExhaustedByModel: acc.quotaExhaustedByModel || null,
     cachedQuota: acc.cachedQuota || null,
     savedAt: acc.savedAt || ""
   };
@@ -112,6 +113,9 @@ export function startApiServer(config, store, proxyRef) {
       storedToken: tokenObj
     };
     delete state.accounts[email].alias;
+    delete state.accounts[email].lastProbeError;
+    delete state.accounts[email].routeBlockedUntil;
+    delete state.accounts[email].lastTokenRefreshError;
     store.save();
     await probeAccountQuota(config, store, email).catch(() => {});
     return state.accounts[email];
