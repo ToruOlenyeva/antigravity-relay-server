@@ -95,7 +95,7 @@ services:
       AGY_BINARY_PATH: /opt/agy         # Or override via OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET
     ports:
       - "127.0.0.1:8089:8089"           # Bind Web UI to loopback behind Caddy / Nginx + Authentik
-      # - "127.0.0.1:8091:8091"         # Uncomment if host-local ACP clients connect over localhost
+      - "127.0.0.1:8091:8091"           # Loopback-only for host-local CLI or host-network containers (NEVER bind 0.0.0.0)
     volumes:
       - ./data:/data                    # Stores encrypted accounts vault + generated 32-byte key
       - /path/to/agy:/opt/agy:ro        # Read-only mount for dynamic OAuth client resolution

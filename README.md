@@ -95,7 +95,7 @@ services:
       AGY_BINARY_PATH: /opt/agy         # 或改用 OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET 环境变量
     ports:
       - "127.0.0.1:8089:8089"           # 建议仅绑定回环，由 Caddy/Nginx+Authentik 统一反代暴露
-      # - "127.0.0.1:8091:8091"         # 若宿主机本地 CLI 需直接访问 8091，可取消注释映射
+      - "127.0.0.1:8091:8091"           # 仅绑定本机回环，供宿主机 CLI 或 host 网络容器直连（严禁改为 0.0.0.0）
     volumes:
       - ./data:/data                    # 存放 AES-256-GCM 加密账户库与 自动生成的 vault.key
       - /path/to/agy:/opt/agy:ro        # 只读挂载官方 CLI 二进制用于提取 OAuth 客户端参数
