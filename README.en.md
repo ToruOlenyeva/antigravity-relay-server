@@ -92,13 +92,13 @@ services:
       DATA_DIR: /data
       AUTH_MODE: proxy                  # proxy (trusted forward-auth) or password (HMAC session cookie)
       # AUTH_PASSWORD: "change-me"     # Required when AUTH_MODE=password
-      AGY_BINARY_PATH: /opt/agy         # Or override via OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET
+      AGY_BINARY_PATH: /opt/agy-bin/agy # Or override via OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET
     ports:
       - "127.0.0.1:8089:8089"           # Bind Web UI to loopback behind Caddy / Nginx + Authentik
       - "127.0.0.1:8091:8091"           # Loopback-only for host-local CLI or host-network containers (NEVER bind 0.0.0.0)
     volumes:
       - ./data:/data                    # Stores encrypted accounts vault + generated 32-byte key
-      - /path/to/agy:/opt/agy:ro        # Read-only mount for dynamic OAuth client resolution
+      - /path/to/.local/bin:/opt/agy-bin:ro # Read-only directory mount avoids stale inode after host agy updates
     networks:
       - relay-net
 ```

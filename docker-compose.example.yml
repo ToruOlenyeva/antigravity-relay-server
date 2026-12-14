@@ -12,13 +12,13 @@ services:
       # "password" (built-in login screen) or "proxy" (behind Authentik / Authelia)
       AUTH_MODE: password
       AUTH_PASSWORD: change-this-strong-password
-      # Optional: read-only path to an Antigravity CLI binary (`agy`) for dynamic OAuth client discovery
-      AGY_BINARY_PATH: /opt/agy
+      # Optional: read-only path to the mounted Antigravity CLI binary (`agy`) for dynamic OAuth client discovery
+      AGY_BINARY_PATH: /opt/agy-bin/agy
     ports:
       - "127.0.0.1:8089:8089"
       # Expose 8091 to local loopback or trusted private LAN if external ACP editors connect directly
       - "127.0.0.1:8091:8091"
     volumes:
       - ./data:/data
-      # Optional: mount your `agy` binary read-only so OAuth client metadata does not need manual env configuration
-      - /path/to/.local/bin/agy:/opt/agy:ro
+      # Recommended: mount the host `.local/bin` directory read-only so `agy update` inode changes take effect without container restarts
+      - /path/to/.local/bin:/opt/agy-bin:ro

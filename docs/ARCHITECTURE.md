@@ -96,7 +96,7 @@ antigravity-relay-server/
 
 Linux Go 编译的 `agy` 二进制将不同长度字符串分散放入 `.rodata` 字符串池（例如 `apps.googleusercontent.com` 与 35 字节密钥在文件中的偏移间隔可达 800 KB 以上），单靠邻近字节窗口无法可靠配对。`src/oauth-elf.mjs` 通过纯字节解析实现高精度无依赖提取：
 
-1. 读取 `/opt/agy`（推荐 Docker `:ro` 只读挂载）的 ELF64 段表头，定位 `.rodata` 与 `.text` 的虚拟基址 `vaddr`、文件偏移 `offset` 与长度 `size`。
+1. 读取 `AGY_BINARY_PATH` 指向的 `agy` 二进制（推荐按目录 `:ro` 只读挂载 `/path/to/.local/bin:/opt/agy-bin:ro` 并设为 `/opt/agy-bin/agy`，避免宿主 `agy update` 替换文件换 inode 导致容器停留旧版）的 ELF64 段表头，定位 `.rodata` 与 `.text` 的虚拟基址 `vaddr`、文件偏移 `offset` 与长度 `size`。
 2. 流式分片扫描 `.rodata`，分别索引全部消费级 Client ID 候选地址 `idByAddr` 与 35 字节密钥候选地址 `secByAddr`。
 3. 流式扫描 `.text` 机器码中的 x86-64 RIP 相对寻址 `LEA` 指令（REX 前缀 `0x48` / `0x4C` + `0x8D` + `ModR/M` `[rip + disp32]`），计算目标虚拟地址 `target = text.vaddr + pc + 7 + disp32`。
 4. 在指令距离 `<= 256` 字节窗口内配对同时被同一初始化逻辑加载的 Client ID 与 Secret；若非 x86-64 ELF 环境，亦可通过 `OAUTH_CLIENT_ID` 与 `OAUTH_CLIENT_SECRET` 环境变量直接注入。
@@ -119,7 +119,7 @@ Linux Go 编译的 `agy` 二进制将不同长度字符串分散放入 `.rodata`
 | `DATA_DIR` | `/data` | `vault.key` 与 `relay-state.json` 存储目录 |
 | `AUTH_MODE` | `password` | 认证模式：`proxy`（前置网关鉴权）或 `password`（内置密码） |
 | `AUTH_PASSWORD` | 空 | 当 `AUTH_MODE=password` 时推荐显式设置；若留空则在每次启动时通过 CSPRNG 自动生成临时随机密码并打印至启动日志 |
-| `AGY_BINARY_PATH` | `/opt/agy` | 只读挂载的 `agy` 二进制路径 |
+| `AGY_BINARY_PATH` | `/opt/agy` | 只读挂载的 `agy` 二进制路径（Docker 推荐目录挂载并设为 `/opt/agy-bin/agy` 以支持宿主更新免重启） |
 | `OAUTH_CLIENT_ID` | 空 | 可选显式覆盖 OAuth Client ID |
 | `OAUTH_CLIENT_SECRET` | 空 | 可选显式覆盖 OAuth Client Secret |
 | `UPSTREAM_HOST` | `daily-cloudcode-pa.googleapis.com` | 默认个人号 CloudCode 上游域名 |

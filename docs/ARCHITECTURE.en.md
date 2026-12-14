@@ -96,7 +96,7 @@ antigravity-relay-server/
 
 Go binaries compile string literals into length-sorted `.rodata` pools, often separating an OAuth client ID and its 35-byte consumer secret by more than 800 KB. Instead of brittle adjacent-byte scanning, `src/oauth-elf.mjs` correlates code references directly:
 
-1. Parses ELF64 section headers on `/opt/agy` (mounted `:ro`) to read `.rodata` and `.text` virtual base addresses (`vaddr`), file offsets, and sizes.
+1. Parses ELF64 section headers on the `agy` binary at `AGY_BINARY_PATH` (prefer a read-only directory mount `/path/to/.local/bin:/opt/agy-bin:ro` with `/opt/agy-bin/agy` so host `agy update` inode replacements take effect without container restarts) to read `.rodata` and `.text` virtual base addresses (`vaddr`), file offsets, and sizes.
 2. Streams `.rodata` in 4 MB chunks to index virtual addresses for consumer client IDs (`idByAddr`) and 35-character consumer secrets (`secByAddr`).
 3. Streams `.text` machine code scanning x86-64 RIP-relative `LEA` instructions (`0x48`/`0x4C` REX + `0x8D` + `ModR/M` `[rip + disp32]`) to compute `target = text.vaddr + pc + 7 + disp32`.
 4. Matches the closest `ID` and `SEC` load pair within `<= 256` bytes in `.text`. Deployments on non-x86 architectures or without binary mounts can override credentials cleanly via `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`.
@@ -119,7 +119,7 @@ Go binaries compile string literals into length-sorted `.rodata` pools, often se
 | `DATA_DIR` | `/data` | Directory holding `vault.key` and `relay-state.json` |
 | `AUTH_MODE` | `password` | `proxy` (trusted forward-auth) or `password` (built-in login) |
 | `AUTH_PASSWORD` | empty | Recommended when `AUTH_MODE=password`; if left unset, generates a random ephemeral password per boot via CSPRNG and prints it to startup logs |
-| `AGY_BINARY_PATH` | `/opt/agy` | Path to read-only mounted `agy` ELF64 binary |
+| `AGY_BINARY_PATH` | `/opt/agy` | Path to read-only mounted `agy` ELF64 binary (in Docker, prefer a directory mount with `/opt/agy-bin/agy` for zero-restart host updates) |
 | `OAUTH_CLIENT_ID` | empty | Optional explicit OAuth Client ID override |
 | `OAUTH_CLIENT_SECRET` | empty | Optional explicit OAuth Client Secret override |
 | `UPSTREAM_HOST` | `daily-cloudcode-pa.googleapis.com` | Upstream CloudCode host |
