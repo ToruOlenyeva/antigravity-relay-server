@@ -190,6 +190,7 @@ export function startApiServer(config, store, proxyRef) {
           syncPoolSubTiers(state);
           store.save();
         }
+        const proxyStats = proxyRef.getStats();
         const accounts = Object.values(state.accounts || {}).map((acc) => sanitizeAccountForUi(acc));
         return sendJson(res, 200, {
           ok: true,
@@ -197,7 +198,9 @@ export function startApiServer(config, store, proxyRef) {
           authenticated: guard.isAuthenticated(req),
           proxyPort: config.proxyPort,
           proxyOnline: true,
-          proxyStats: proxyRef.getStats(),
+          proxyStats,
+          lastProxyHit: proxyStats.lastProxyHit || null,
+          recentProxyErrors: Array.isArray(proxyStats.recentProxyErrors) ? proxyStats.recentProxyErrors : [],
           oauthReady: Boolean(resolveOAuthClient(config).clientId),
           accounts,
           availableModels: collectPoolAvailableModels(state),

@@ -9,7 +9,12 @@ import {
   parseQuotaExhaustedResetMs,
   probeAccountQuota
 } from "./quota-probe.mjs";
-import { patchFetchAvailableModelsWithPool, selectAccountForModel, stripThoughtSignaturesFromJson } from "./router.mjs";
+import {
+  isAccountRouteBlocked,
+  patchFetchAvailableModelsWithPool,
+  selectAccountForModel,
+  stripThoughtSignaturesFromJson
+} from "./router.mjs";
 
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
@@ -64,6 +69,7 @@ function cleanForwardHeaders(inHeaders, targetHost, bodyLen, bearerToken = "") {
   for (const [k, v] of Object.entries(inHeaders || {})) {
     const kl = k.toLowerCase();
     if (["host", "content-length", "connection", "transfer-encoding"].includes(kl)) continue;
+    if (bearerToken && kl === "x-goog-user-project") continue;
     out[k] = v;
   }
   out.host = targetHost;
@@ -72,9 +78,10 @@ function cleanForwardHeaders(inHeaders, targetHost, bodyLen, bearerToken = "") {
   return out;
 }
 
-function sendErrorResponse(res, status, message) {
+function sendErrorResponse(res, status, message, extra = {}) {
   if (res.headersSent) return;
-  const buf = Buffer.from(JSON.stringify({ error: { code: status, message } }), "utf8");
+  const errObj = { code: status, message, ...(extra || {}) };
+  const buf = Buffer.from(JSON.stringify({ error: errObj }), "utf8");
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": buf.length });
   res.end(buf);
 }
@@ -83,8 +90,33 @@ function sendErrorResponse(res, status, message) {
  * Transparent CloudCode proxy & model router on PROXY_PORT (default 8091).
  */
 export function startProxyServer(config, store) {
-  const stats = { requests: 0, routed: 0, passthrough: 0, retries: 0, lastRoutedAt: 0 };
+  const stats = {
+    requests: 0,
+    routed: 0,
+    passthrough: 0,
+    retries: 0,
+    lastRoutedAt: 0,
+    lastProxyHit: null,
+    recentProxyErrors: []
+  };
   const probeTimers = new Map();
+
+  const recordProxyError = (entry) => {
+    const next = {
+      at: new Date().toISOString(),
+      statusCode: Number(entry?.statusCode || 500),
+      endpoint: String(entry?.endpoint || ""),
+      rawModel: String(entry?.rawModel || ""),
+      family: String(entry?.family || ""),
+      targetAccountId: String(entry?.targetAccountId || ""),
+      strippedSignatures: Number(entry?.strippedSignatures || 0),
+      message: String(entry?.message || "").slice(0, 500)
+    };
+    stats.recentProxyErrors.unshift(next);
+    if (stats.recentProxyErrors.length > 15) {
+      stats.recentProxyErrors.length = 15;
+    }
+  };
 
   const scheduleQuotaRefresh = (accountId) => {
     if (!accountId) return;
@@ -144,22 +176,49 @@ export function startProxyServer(config, store) {
     const urlLower = String(req.url || "").toLowerCase();
     const isInference = Boolean(parsedJson && (parsedJson.model || /generatecontent|counttokens/i.test(urlLower)));
     const isModelsList = /fetchavailablemodels/i.test(urlLower);
+    const isLoadCodeAssist = /loadcodeassist/i.test(urlLower);
     const autoRetry = state.routing?.autoRetryOnTransientError !== false;
     const excludedIds = new Set();
+    const SERVER_5XX_BACKOFF_MS = [1000, 2200, 4000];
+    const RATE_LIMIT_429_BACKOFF_MS = [1500, 3000];
+    let transient5xxRetries = 0;
+    let rateLimit429Backoffs = 0;
+    let lastErrorResponse = null;
 
-    const maxAttempts = isInference ? Math.max(poolAccounts.length + 2, 4) : 2;
+    const maxAttempts = isInference ? Math.max(poolAccounts.length + 4, 6) : 3;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (ac.signal.aborted) return;
 
       const rawModel = String(parsedJson?.model || "");
       const picked = selectAccountForModel(rawModel, state, excludedIds);
-      const targetAcc = picked?.acc || null;
+      let targetAcc = picked?.acc || null;
+      if (isInference && !targetAcc && poolAccounts.length > 0) {
+        if (lastErrorResponse) {
+          res.writeHead(lastErrorResponse.status, lastErrorResponse.headers);
+          res.end(lastErrorResponse.buf);
+          return;
+        }
+        const msg = `No eligible pooled account available for ${rawModel || "model"} (quota exhausted or restricted).`;
+        recordProxyError({ statusCode: 429, endpoint: req.url, rawModel, family: rawModel, message: msg });
+        return sendErrorResponse(res, 429, msg, { status: "RESOURCE_EXHAUSTED" });
+      }
+      if (!isInference && !targetAcc) {
+        targetAcc =
+          poolAccounts.find((a) => !excludedIds.has(a.id) && !isAccountRouteBlocked(a)) ||
+          poolAccounts.find((a) => !excludedIds.has(a.id)) ||
+          null;
+      }
       const token = targetAcc ? await ensureValidAccessToken(config, store, targetAcc) : "";
+      if (targetAcc && !token) {
+        excludedIds.add(targetAcc.id);
+        continue;
+      }
 
       let bodyToSend = rawBody;
+      let strippedSigCount = 0;
       if (parsedJson && token) {
         const cloned = JSON.parse(JSON.stringify(parsedJson));
-        stripThoughtSignaturesFromJson(cloned);
+        strippedSigCount = stripThoughtSignaturesFromJson(cloned, { onlyGcpSignatures: true });
         if (targetAcc?.companionProjectId && "project" in cloned) {
           cloned.project = targetAcc.companionProjectId;
         }
@@ -191,12 +250,30 @@ export function startProxyServer(config, store) {
           await sleep(Math.min(3000, 800 * (attempt + 1)), ac.signal);
           continue;
         }
-        return sendErrorResponse(res, 502, fwd.error?.message || "Upstream connection failed");
+        const errMsg = fwd.error?.message || "Upstream connection failed";
+        recordProxyError({
+          statusCode: 502,
+          endpoint: req.url,
+          rawModel,
+          family: picked?.family || rawModel,
+          targetAccountId: targetAcc?.id || "",
+          strippedSignatures: strippedSigCount,
+          message: errMsg
+        });
+        return sendErrorResponse(res, 502, errMsg);
       }
 
       const status = fwd.res.statusCode || 200;
       if (status >= 200 && status < 300) {
         if (targetAcc && isInference) {
+          stats.lastProxyHit = {
+            at: new Date().toISOString(),
+            endpoint: req.url,
+            rawModel,
+            family: picked?.family || rawModel,
+            targetAccountId: targetAcc.id,
+            strippedSignatures: strippedSigCount
+          };
           if (targetAcc.lastProbeError || targetAcc.routeBlockedUntil || targetAcc.lastTokenRefreshError) {
             delete targetAcc.lastProbeError;
             delete targetAcc.routeBlockedUntil;
@@ -204,6 +281,32 @@ export function startProxyServer(config, store) {
             store.save();
           }
           scheduleQuotaRefresh(targetAcc.id);
+        }
+        if (isLoadCodeAssist) {
+          const chunks = [];
+          fwd.res.on("data", (c) => chunks.push(c));
+          fwd.res.on("end", () => {
+            const rawResp = Buffer.concat(chunks);
+            try {
+              const decodedText = decodeBody(rawResp, fwd.res.headers["content-encoding"]);
+              const respJson = JSON.parse(decodedText);
+              const cPid = String(
+                respJson?.cloudaicompanionProject?.id ||
+                respJson?.cloudaicompanionProject ||
+                ""
+              ).trim();
+              if (cPid && !/consumer/i.test(cPid) && targetAcc && targetAcc.companionProjectId !== cPid) {
+                targetAcc.companionProjectId = cPid;
+                store.save();
+              }
+            } catch {}
+            const outHdr = { ...fwd.res.headers };
+            delete outHdr["transfer-encoding"];
+            outHdr["content-length"] = String(rawResp.length);
+            res.writeHead(status, outHdr);
+            res.end(rawResp);
+          });
+          return;
         }
         if (isModelsList) {
           const chunks = [];
@@ -239,22 +342,33 @@ export function startProxyServer(config, store) {
       const errBuf = Buffer.concat(errChunks);
       const errText = decodeBody(errBuf, fwd.res.headers["content-encoding"]);
       const isHelperNotFoundRetry = Boolean(picked?.isInternalHelper && status === 404);
+      const isTransient5xx = [500, 502, 503, 504].includes(status);
 
+      if (autoRetry && isTransient5xx && transient5xxRetries < SERVER_5XX_BACKOFF_MS.length && attempt + 1 < maxAttempts) {
+        stats.retries += 1;
+        const delayMs = SERVER_5XX_BACKOFF_MS[transient5xxRetries++];
+        if (await sleep(delayMs, ac.signal)) {
+          continue;
+        }
+        return;
+      }
+
+      let isLongExhausted429 = false;
+      const parsedErr = parseCloudCodeApiError({ status, raw: errText }, req.url);
       if (targetAcc && (status === 401 || status === 403 || status === 429 || isHelperNotFoundRetry)) {
         excludedIds.add(targetAcc.id);
         if (status === 401 || status === 403) {
-          const parsedErr = parseCloudCodeApiError({ status, raw: errText }, req.url);
           if (parsedErr) {
             targetAcc.lastProbeError = { ...parsedErr, at: Date.now() };
             delete targetAcc.routeBlockedUntil;
             store.save();
           }
         } else if (status === 429) {
-          const parsedErr = parseCloudCodeApiError({ status: 429, raw: errText }, req.url);
           const errCombined = `${parsedErr?.reason || ""} ${parsedErr?.message || ""} ${errText}`;
           if (/QUOTA_EXHAUSTED|Individual quota reached|quota reached|Resets in/i.test(errCombined)) {
             const resetInfo = parseQuotaExhaustedResetMs(errCombined);
             const untilMs = resetInfo ? resetInfo.resetAtMs : (Date.now() + 600000);
+            isLongExhausted429 = untilMs - Date.now() >= 600000;
             const resetTime = resetInfo ? resetInfo.resetTime : new Date(untilMs).toISOString();
             const familyKey = String(picked?.family || rawModel || "").trim().toLowerCase();
             if (familyKey) {
@@ -275,29 +389,56 @@ export function startProxyServer(config, store) {
         }
       }
 
-      const canRetry =
-        attempt + 1 < maxAttempts &&
-        (status === 429 || status === 401 || status === 403 || isHelperNotFoundRetry || (autoRetry && [500, 502, 503, 504].includes(status)));
-      if (canRetry) {
-        stats.retries += 1;
-        if (excludedIds.size >= poolAccounts.length) {
-          if (!autoRetry) break;
-          excludedIds.clear();
-          const retryAfter = Number.parseInt(String(fwd.res.headers["retry-after"] || "2"), 10);
-          await sleep(Math.min(6000, Math.max(800, (Number.isFinite(retryAfter) ? retryAfter : 2) * 1000)), ac.signal);
-        }
-        continue;
-      }
-
       const outHdr = { ...fwd.res.headers };
       delete outHdr["transfer-encoding"];
       outHdr["content-length"] = String(errBuf.length);
+      lastErrorResponse = { status, headers: outHdr, buf: errBuf };
+      recordProxyError({
+        statusCode: status,
+        endpoint: req.url,
+        rawModel,
+        family: picked?.family || rawModel,
+        targetAccountId: targetAcc?.id || "",
+        strippedSignatures: strippedSigCount,
+        message: parsedErr?.message || errText || `HTTP ${status}`
+      });
+
+      const canSwitchOrRetry =
+        attempt + 1 < maxAttempts &&
+        (status === 429 || status === 401 || status === 403 || isHelperNotFoundRetry);
+      if (canSwitchOrRetry) {
+        if (excludedIds.size >= poolAccounts.length) {
+          if (!autoRetry || status !== 429 || isLongExhausted429 || rateLimit429Backoffs >= RATE_LIMIT_429_BACKOFF_MS.length) {
+            break;
+          }
+          excludedIds.clear();
+          const retryAfter = Number.parseInt(String(fwd.res.headers["retry-after"] || ""), 10);
+          const fallbackDelay = RATE_LIMIT_429_BACKOFF_MS[rateLimit429Backoffs++];
+          const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(6000, Math.max(800, retryAfter * 1000))
+            : fallbackDelay;
+          stats.retries += 1;
+          if (!(await sleep(delayMs, ac.signal))) return;
+          continue;
+        }
+        stats.retries += 1;
+        continue;
+      }
+
       res.writeHead(status, outHdr);
       res.end(errBuf);
       return;
     }
 
-    sendErrorResponse(res, 429, "All pooled accounts temporarily unavailable or rate-limited.");
+    if (lastErrorResponse) {
+      res.writeHead(lastErrorResponse.status, lastErrorResponse.headers);
+      res.end(lastErrorResponse.buf);
+      return;
+    }
+
+    sendErrorResponse(res, 429, "All pooled accounts temporarily unavailable or rate-limited.", {
+      status: "RESOURCE_EXHAUSTED"
+    });
   });
 
   server.listen(config.proxyPort, config.proxyHost, () => {

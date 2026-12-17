@@ -1,23 +1,46 @@
-import { getActiveQuotaExhaustedEntry, stripModelVariantSuffix } from "./quota-probe.mjs";
+import {
+  getActiveQuotaExhaustedEntry,
+  isOrchestratorModelLabelOrId,
+  learnModelsIntoRegistry,
+  stripModelVariantSuffix
+} from "./quota-probe.mjs";
 
 const WEEK_PENALTY_MS = 7 * 24 * 3600 * 1000;
 const FALLBACK_TIER_ORDER = ["free", "plus", "pro_lite", "pro", "ultra"];
+const GCP_SIG_BIN_MAGIC = Buffer.from([0x01, 0x8f, 0x3d, 0x6b, 0x5f]);
 
-export function stripThoughtSignaturesFromJson(node) {
+export function isGcpThoughtSignature(sigVal) {
+  if (typeof sigVal !== "string") return false;
+  const s = sigVal.trim();
+  if (!s) return false;
+  if (s.includes("AY89a18") || s.includes("IDxACGAIqQ") || s.includes("CA8QAhgCKk")) {
+    return true;
+  }
+  try {
+    const buf = Buffer.from(s, "base64");
+    if (buf.length >= 5 && buf.includes(GCP_SIG_BIN_MAGIC)) return true;
+  } catch {}
+  return false;
+}
+
+export function stripThoughtSignaturesFromJson(node, opts = {}) {
   if (!node || typeof node !== "object") return 0;
+  const onlyGcpSignatures = Boolean(opts?.onlyGcpSignatures);
   let count = 0;
   if (Array.isArray(node)) {
-    for (const item of node) count += stripThoughtSignaturesFromJson(item);
+    for (const item of node) count += stripThoughtSignaturesFromJson(item, opts);
     return count;
   }
   let strippedHere = false;
   for (const key of Object.keys(node)) {
     if (key === "thoughtSignature" || key === "thought_signature") {
-      delete node[key];
-      strippedHere = true;
-      count += 1;
+      if (!onlyGcpSignatures || isGcpThoughtSignature(node[key])) {
+        delete node[key];
+        strippedHere = true;
+        count += 1;
+      }
     } else if (node[key] && typeof node[key] === "object") {
-      const sub = stripThoughtSignaturesFromJson(node[key]);
+      const sub = stripThoughtSignaturesFromJson(node[key], opts);
       count += sub;
       if (sub > 0 && key === "parts" && Array.isArray(node.parts)) {
         const filtered = node.parts.filter((p) => {
@@ -34,6 +57,87 @@ export function stripThoughtSignaturesFromJson(node) {
     if (rest.length === 0) delete node.thought;
   }
   return count;
+}
+
+export function extractOrchestratorTarget(labelOrId) {
+  const s = String(labelOrId || "").trim();
+  if (!s) return "";
+  const parenMatch = /^orchestrator\s*\(([^)]+)\)$/i.exec(s);
+  if (parenMatch) {
+    return parenMatch[1].trim().toLowerCase();
+  }
+  if (/orchestrator.*g1-pro|^orchestrator-argon$/i.test(s)) {
+    return "argon";
+  }
+  const slugMatch = /orchestrator[-_]([a-z0-9][a-z0-9._-]*)$/i.exec(s);
+  if (slugMatch) {
+    const raw = slugMatch[1]
+      .toLowerCase()
+      .replace(/^g\d+[-_](?=[a-z])/i, "")
+      .replace(/[-_]+/g, " ")
+      .trim();
+    return raw === "pro" ? "argon" : raw;
+  }
+  return "";
+}
+
+function matchesModelTargetTokens(text, target) {
+  const cleanTarget = String(target || "").trim().toLowerCase();
+  if (!cleanTarget) return false;
+  const tokens = cleanTarget.split(/[^a-z0-9.]+/i).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const hay = String(text || "");
+  return tokens.every((tok) => {
+    const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(^|[^a-z0-9.])${escaped}([^a-z0-9.]|$)`, "i").test(hay);
+  });
+}
+
+export function resolveUnderlyingModelFamilyForOrchestrator(labelOrId, state = null) {
+  const raw = String(labelOrId || "").trim();
+  if (!raw) return "";
+  const stripped = stripModelVariantSuffix(raw);
+  const spacedMatch = /^orchestrator\s+([^(].+)$/i.exec(stripped);
+  if (spacedMatch) {
+    const inner = stripModelVariantSuffix(spacedMatch[1]);
+    if (inner && !isOrchestratorModelLabelOrId(inner)) return inner;
+  }
+  if (/^model_placeholder_m537$/i.test(stripped)) return "Gemini 4 Neon";
+  if (/^model_placeholder_m668$|orchestrator.*g1-pro|^orchestrator-argon$/i.test(stripped)) {
+    return "Gemini 4 Argon";
+  }
+  const target = extractOrchestratorTarget(stripped);
+  if (!target) return "";
+  if (/^neon$/i.test(target)) return "Gemini 4 Neon";
+  if (/^argon$/i.test(target)) return "Gemini 4 Argon";
+  if (/^hydrogen$/i.test(target)) return "Gemini 4 Hydrogen";
+  if (/^carbon$/i.test(target)) return "Gemini 4 Carbon";
+  if (/^(?:gemini\s*3\.8\s*)?flash$/i.test(target)) return "Gemini 3.8 Flash";
+  if (/^(?:claude\s*)?opus[\s._-]*5[._-]*5$/i.test(target)) return "Claude Opus 5.5";
+  if (/^(?:claude\s*)?sonnet[\s._-]*5[._-]*5$/i.test(target)) return "Claude Sonnet 5.5";
+
+  const dynReg = state?.meta?.dynamicModelRegistry || {};
+  const catalog = Array.isArray(dynReg.clientCatalog) ? dynReg.clientCatalog : [];
+  for (const item of catalog) {
+    if (item?.label && !isOrchestratorModelLabelOrId(item.label) && matchesModelTargetTokens(item.label, target)) {
+      return stripModelVariantSuffix(item.label);
+    }
+  }
+  for (const acc of Object.values(state?.accounts || {})) {
+    for (const m of acc?.cachedQuota?.availableModels || []) {
+      const lbl = stripModelVariantSuffix(m?.label || m?.modelId || "");
+      if (lbl && !isOrchestratorModelLabelOrId(lbl) && matchesModelTargetTokens(lbl, target)) {
+        return lbl;
+      }
+    }
+  }
+  return "";
+}
+
+export function isArgonGatedLabelOrId(labelOrId) {
+  return /\bargon\b|orchestrator.*g1-pro|\bmodel_placeholder_m(417|418|419|421|668)\b|^orchestrator-argon$/i.test(
+    String(labelOrId || "").trim()
+  );
 }
 
 export function getAccountTierKey(acc) {
@@ -69,18 +173,31 @@ export function resolveModelFamily(rawModel, state) {
   const s = String(rawModel || "").trim();
   if (!s) return "";
   const lower = s.toLowerCase();
+  const unwrapOrch = (val) => {
+    const clean = stripModelVariantSuffix(val);
+    if (!clean) return "";
+    if (isOrchestratorModelLabelOrId(clean)) {
+      return resolveUnderlyingModelFamilyForOrchestrator(clean, state) || clean;
+    }
+    return clean;
+  };
+  if (isOrchestratorModelLabelOrId(s)) {
+    const directOrch = resolveUnderlyingModelFamilyForOrchestrator(s, state);
+    if (directOrch) return directOrch;
+  }
+
   const stripped = stripModelVariantSuffix(s);
   const strippedLower = stripped.toLowerCase();
   const strippedNorm = strippedLower.replace(/[-_\s]+/g, " ").trim();
-  const reg = state.meta?.dynamicModelRegistry || {};
+  const reg = state?.meta?.dynamicModelRegistry || {};
 
-  if (reg.placeholderToFamily?.[lower]) return reg.placeholderToFamily[lower];
-  if (reg.placeholderToFamily?.[strippedLower]) return reg.placeholderToFamily[strippedLower];
+  if (reg.placeholderToFamily?.[lower]) return unwrapOrch(reg.placeholderToFamily[lower]);
+  if (reg.placeholderToFamily?.[strippedLower]) return unwrapOrch(reg.placeholderToFamily[strippedLower]);
 
-  for (const acc of Object.values(state.accounts || {})) {
+  for (const acc of Object.values(state?.accounts || {})) {
     for (const m of acc.cachedQuota?.availableModels || []) {
-      const mFam = stripModelVariantSuffix(m.label || m.modelId || "");
-      if (!mFam) continue;
+      const mFam = unwrapOrch(m.label || m.modelId || "");
+      if (!mFam || isOrchestratorModelLabelOrId(mFam)) continue;
       const mFamLower = mFam.toLowerCase();
       if (
         mFamLower === lower ||
@@ -94,7 +211,7 @@ export function resolveModelFamily(rawModel, state) {
       }
     }
   }
-  return stripped || s;
+  return unwrapOrch(s) || stripped || s;
 }
 
 function findGroupForModel(groups, familyLower) {
@@ -151,10 +268,44 @@ function isModelVisibleInPool(state, rawModel, baseFamily) {
   return false;
 }
 
+function resolveActiveFlashRoutingFamily(state) {
+  if (isModelVisibleInPool(state, "Gemini 4 Hydrogen", "Gemini 4 Hydrogen")) {
+    return "Gemini 4 Hydrogen";
+  }
+  if (isModelVisibleInPool(state, "Gemini 3.8 Flash", "Gemini 3.8 Flash")) {
+    return "Gemini 3.8 Flash";
+  }
+  for (const acc of Object.values(state?.accounts || {})) {
+    for (const m of acc?.cachedQuota?.availableModels || []) {
+      const lbl = stripModelVariantSuffix(String(m?.label || m?.modelId || "").trim());
+      if (lbl && /gemini.*(?:hydrogen|flash|lite)/i.test(lbl)) {
+        return lbl;
+      }
+    }
+  }
+  return "Gemini 4 Hydrogen";
+}
+
+function resolveFlashHelperRouteSpec(routeMap, activeFlashFamily, defaultSpec) {
+  const candidates = [
+    routeMap?.[activeFlashFamily],
+    routeMap?.["Gemini 4 Hydrogen"],
+    routeMap?.["Gemini 3.8 Flash"]
+  ];
+  for (const spec of candidates) {
+    const t = String(spec || "").trim();
+    if (t && t !== "follow_current") {
+      return t;
+    }
+  }
+  return !defaultSpec || defaultSpec === "follow_current" ? "auto_poll" : defaultSpec;
+}
+
 export function resolveInternalHelperRoute(rawModel, baseFamily, state) {
   const routing = state?.routing || {};
   const routeMap = routing.models || {};
-  const defaultSpec = String(routing.defaultPolicy || "auto_poll").trim() || "auto_poll";
+  const rawDefault = String(routing.defaultPolicy || "auto_poll").trim() || "auto_poll";
+  const defaultSpec = rawDefault === "follow_current" ? "auto_poll" : rawDefault;
   const normalizeSpec = (s) => {
     const t = String(s || "").trim();
     return !t || t === "follow_current" ? defaultSpec : t;
@@ -163,9 +314,26 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, state) {
   const fam = String(baseFamily || "").trim();
   const rawLower = raw.toLowerCase();
   const rawUpper = raw.toUpperCase();
+  const famLower = fam.toLowerCase();
+  const activeFlashFamily = resolveActiveFlashRoutingFamily(state);
+  const isFlashLike =
+    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(rawLower) ||
+    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(famLower) ||
+    /flash[-_\s]*worker/i.test(rawLower);
 
   const explicit = routeMap[fam] || routeMap[raw] || routeMap[rawLower] || routeMap[rawUpper];
   if (explicit) {
+    const visibleInPool = isModelVisibleInPool(state, raw, fam);
+    if (!visibleInPool && isFlashLike) {
+      return {
+        routeSpec: resolveFlashHelperRouteSpec(routeMap, activeFlashFamily, defaultSpec),
+        routingFamily: activeFlashFamily,
+        isInternalHelper: true
+      };
+    }
+    if (!visibleInPool && !isArgonGatedLabelOrId(fam || raw)) {
+      return { routeSpec: normalizeSpec(explicit), routingFamily: fam || raw, isInternalHelper: true };
+    }
     return { routeSpec: normalizeSpec(explicit), routingFamily: fam || raw, isInternalHelper: false };
   }
 
@@ -182,21 +350,44 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, state) {
         isInternalHelper: true
       };
     }
+    if (isFlashLike) {
+      return {
+        routeSpec: resolveFlashHelperRouteSpec(routeMap, activeFlashFamily, defaultSpec),
+        routingFamily: activeFlashFamily,
+        isInternalHelper: true
+      };
+    }
     return {
-      routeSpec: defaultSpec === "follow_current" ? "auto_poll" : defaultSpec,
+      routeSpec: defaultSpec,
       routingFamily: resolvedBase || fam || raw,
+      isInternalHelper: true
+    };
+  }
+
+  if (isFlashLike) {
+    return {
+      routeSpec: resolveFlashHelperRouteSpec(routeMap, activeFlashFamily, defaultSpec),
+      routingFamily: activeFlashFamily,
       isInternalHelper: true
     };
   }
 
   const isLegacyInternal =
     /\bsonar\b|\bflash\b|\blite\b|chat_|tab_|helper|classifier|summarizer|eval|guard/i.test(`${raw} ${fam}`) ||
-    (Boolean(raw) && Object.keys(state?.accounts || {}).length > 0 && !isModelVisibleInPool(state, raw, fam));
+    (Boolean(raw) && !isArgonGatedLabelOrId(fam || raw) && Object.keys(state?.accounts || {}).length > 0 && !isModelVisibleInPool(state, raw, fam));
+
+  if (isLegacyInternal) {
+    return {
+      routeSpec: resolveFlashHelperRouteSpec(routeMap, activeFlashFamily, defaultSpec),
+      routingFamily: activeFlashFamily,
+      isInternalHelper: true
+    };
+  }
 
   return {
-    routeSpec: defaultSpec === "follow_current" ? "auto_poll" : defaultSpec,
+    routeSpec: defaultSpec,
     routingFamily: fam || raw,
-    isInternalHelper: isLegacyInternal
+    isInternalHelper: false
   };
 }
 
@@ -221,8 +412,10 @@ export function extractModelDualQuota(quotaObj, matchedModel, familyStr) {
   return { weeklyPct, weeklyResetMs, fiveHourPct, fiveHourResetMs };
 }
 
-function collectAccountCandidate(acc, familyStr, thresholdPct) {
+function collectAccountCandidate(acc, familyStr, thresholdPct, opts = {}) {
   const familyLower = String(familyStr || "").toLowerCase();
+  const argonGated = isArgonGatedLabelOrId(familyStr);
+  const allowGroupFallback = Boolean(opts?.allowGroupFallback) && !argonGated;
   const quota = acc.cachedQuota;
   if (!quota || typeof quota !== "object") return null;
   const models = quota.availableModels || [];
@@ -230,8 +423,13 @@ function collectAccountCandidate(acc, familyStr, thresholdPct) {
     const id = String(m.modelId || m.label || "").toLowerCase();
     return id === familyLower || (Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === familyLower));
   });
-  if (!matched && familyLower && models.length > 0 && !findGroupForModel(quota.quotaGroups, familyLower)) {
+  if (!matched && argonGated && (models.length > 0 || acc.hasArgonAccess === false)) {
     return null;
+  }
+  if (!matched && familyLower && models.length > 0) {
+    if (!allowGroupFallback || !findGroupForModel(quota.quotaGroups, familyLower)) {
+      return null;
+    }
   }
   if (getActiveQuotaExhaustedEntry(acc, familyStr, matched)) {
     return null;
@@ -278,14 +476,18 @@ export function selectAccountForModel(rawModel, state, excludedIds = new Set()) 
   const routeSpec = resolved.routeSpec;
   const routingFamily = resolved.routingFamily || family;
   const isInternalHelper = Boolean(resolved.isInternalHelper);
+  const argonGated = isArgonGatedLabelOrId(routingFamily);
+  const baseAllowGroupFallback =
+    !argonGated &&
+    (isInternalHelper || (Boolean(routingFamily) && !isModelVisibleInPool(state, rawModel, routingFamily)));
 
   const pool = Object.values(state.accounts || {}).filter(
     (acc) => acc && acc.storedToken?.token && !excludedIds.has(acc.id) && !isAccountRouteBlocked(acc, now)
   );
   if (pool.length === 0) return null;
 
-  const tryPickBest = (list, preferLowerTier = false) => {
-    const cands = list.map((acc) => collectAccountCandidate(acc, routingFamily, thresholdPct)).filter(Boolean);
+  const tryPickBest = (list, preferLowerTier = false, pickOpts = { allowGroupFallback: baseAllowGroupFallback }) => {
+    const cands = list.map((acc) => collectAccountCandidate(acc, routingFamily, thresholdPct, pickOpts)).filter(Boolean);
     return rankCandidates(cands, preferLowerTier);
   };
 
@@ -293,7 +495,7 @@ export function selectAccountForModel(rawModel, state, excludedIds = new Set()) 
     const targetId = routeSpec.slice(8).trim();
     const pinned = pool.find((a) => a.id === targetId);
     if (pinned) {
-      const hit = collectAccountCandidate(pinned, routingFamily, thresholdPct);
+      const hit = collectAccountCandidate(pinned, routingFamily, thresholdPct, { allowGroupFallback: baseAllowGroupFallback });
       if (hit) return { acc: hit.acc, policy: routeSpec, family: routingFamily, isInternalHelper };
     }
     if (!allowFallback) return null;
@@ -311,20 +513,36 @@ export function selectAccountForModel(rawModel, state, excludedIds = new Set()) 
     if (fb) return { acc: fb.acc, policy: routeSpec, family: routingFamily, isInternalHelper, fallback: true };
   }
 
-  const best = tryPickBest(pool, false) || { acc: pool[0] };
+  let best = tryPickBest(pool, false, { allowGroupFallback: baseAllowGroupFallback });
+  if (!best && !baseAllowGroupFallback && !argonGated) {
+    best = tryPickBest(pool, false, { allowGroupFallback: true });
+  }
+  if (!best && !argonGated) {
+    const coldAcc = pool.find((a) => !a.cachedQuota);
+    if (coldAcc) best = { acc: coldAcc };
+  }
   return best?.acc ? { acc: best.acc, policy: routeSpec, family: routingFamily, isInternalHelper } : null;
 }
 
 export function patchFetchAvailableModelsWithPool(rawBodyBuf, state) {
   try {
-    const accounts = Object.values(state.accounts || {}).filter((a) => a && !isAccountRouteBlocked(a));
-    if (accounts.length === 0) return rawBodyBuf;
     const payload = JSON.parse(rawBodyBuf.toString("utf8"));
     if (!payload?.models || typeof payload.models !== "object") return rawBodyBuf;
+    if (state?.meta?.dynamicModelRegistry) {
+      learnModelsIntoRegistry(state, payload);
+    }
+    const accounts = Object.values(state?.accounts || {}).filter((a) => a && !isAccountRouteBlocked(a));
+    if (accounts.length === 0) return rawBodyBuf;
     let changed = false;
     for (const [slug, m] of Object.entries(payload.models)) {
       if (!m || typeof m !== "object" || /disabled$/i.test(slug)) continue;
-      const fam = stripModelVariantSuffix(m.displayName || m.label || slug).toLowerCase();
+      const rawDisp = m.displayName || m.label || slug;
+      const orchFam =
+        isOrchestratorModelLabelOrId(rawDisp) || isOrchestratorModelLabelOrId(slug)
+          ? resolveUnderlyingModelFamilyForOrchestrator(rawDisp, state) ||
+            resolveUnderlyingModelFamilyForOrchestrator(slug, state)
+          : "";
+      const fam = (orchFam || stripModelVariantSuffix(rawDisp)).toLowerCase();
       const cand = accounts.find((a) =>
         (a.cachedQuota?.availableModels || []).some((am) => {
           const id = String(am.modelId || am.label || "").toLowerCase();
